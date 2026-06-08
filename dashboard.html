@@ -1,0 +1,1101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Podcast Performance Dashboard</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Google Fonts: Inter for clean data legibility -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <!-- React & Babel CDN -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            color: #334155; /* Slate 700 */
+        }
+        /* Soft watercolor canvas theme matching Erica's art */
+        .watercolor-canvas {
+            background-color: #FAF8F5; /* Light linen canvas background */
+            background-image: 
+                radial-gradient(at 5% 10%, rgba(201, 216, 205, 0.25) 0px, transparent 50%),   /* Soft Sage */
+                radial-gradient(at 95% 15%, rgba(233, 200, 188, 0.25) 0px, transparent 50%),   /* Soft Peach */
+                radial-gradient(at 50% 85%, rgba(213, 195, 205, 0.20) 0px, transparent 50%);  /* Soft Lavender */
+            background-attachment: fixed;
+        }
+        /* Clean focus transitions */
+        input:focus, select:focus, textarea:focus {
+            outline: none;
+            border-color: #94a3b8 !important; /* Slate 400 */
+            box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.1);
+        }
+    </style>
+</head>
+<body class="watercolor-canvas min-h-screen pb-32">
+
+    <!-- React Root Mount Target -->
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        const RSS_FEED_URL = "https://anchor.fm/s/11144719c/podcast/rss";
+
+        const defaultPlatformSubs = {
+            Spotify: 0,
+            ApplePodcasts: 0,
+            InsightTimer: 0,
+            AmazonMusic: 0,
+            YouTube: 0
+        };
+
+        const defaultStats = {
+            retentionRate: 75, // Baseline listener retention rate
+        };
+
+        function App() {
+            // Live Dynamic Subscriber Base (saved locally)
+            const [platformSubs, setPlatformSubs] = useState(() => {
+                const saved = localStorage.getItem('erica_podcast_subs_by_platform');
+                return saved ? JSON.parse(saved) : defaultPlatformSubs;
+            });
+
+            // Base KPI retention metrics
+            const [stats, setStats] = useState(() => {
+                const saved = localStorage.getItem('erica_rss_podcast_stats_v2');
+                return saved ? JSON.parse(saved) : defaultStats;
+            });
+
+            // Episode Ratings (Map of epGuid or epTitle -> { ratingCount: number, ratingVal: number })
+            const [episodeRatings, setEpisodeRatings] = useState(() => {
+                const saved = localStorage.getItem('erica_rss_episode_ratings');
+                return saved ? JSON.parse(saved) : {};
+            });
+
+            // Temp state to track input changes in real-time before clicking "Save" on an episode
+            const [tempRatings, setTempRatings] = useState({});
+
+            // RSS Feed State elements
+            const [feedMetadata, setFeedMetadata] = useState(null);
+            const [episodes, setEpisodes] = useState([]);
+            const [isLoadingFeed, setIsLoadingFeed] = useState(true);
+            const [feedError, setFeedError] = useState(null);
+
+            // Pagination settings
+            const [currentPage, setCurrentPage] = useState(1);
+            const episodesPerPage = 30;
+
+            // Audio playback interface states
+            const [currentEpisode, setCurrentEpisode] = useState(null);
+            const [isPlaying, setIsPlaying] = useState(false);
+            const [audioProgress, setAudioProgress] = useState(0);
+            const [audioDuration, setAudioDuration] = useState(0);
+
+            // Modals, Backup & Toast Elements
+            const [showSubsModal, setShowSubsModal] = useState(false);
+            const [showRetentionModal, setShowRetentionModal] = useState(false);
+            const [showBackupPanel, setShowBackupPanel] = useState(false);
+            const [toast, setToast] = useState(null);
+
+            const audioRef = useRef(null);
+            const fileInputRef = useRef(null);
+
+            useEffect(() => {
+                async function fetchPodcastFeed() {
+                    setIsLoadingFeed(true);
+                    setFeedError(null);
+                    
+                    const strategies = [
+                        { name: "Direct Connection", url: RSS_FEED_URL },
+                        { name: "CorsProxy.io", url: `https://corsproxy.io/?url=${encodeURIComponent(RSS_FEED_URL)}` },
+                        { name: "AllOrigins Proxy", url: `https://api.allorigins.win/raw?url=${encodeURIComponent(RSS_FEED_URL)}` },
+                        { name: "Codetabs Proxy", url: `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(RSS_FEED_URL)}` }
+                    ];
+
+                    let xmlText = null;
+                    let successStrategy = null;
+
+                    for (const strategy of strategies) {
+                        try {
+                            console.log(`Attempting feed XML grab via strategy: ${strategy.name}`);
+                            const response = await fetch(strategy.url);
+                            if (response.ok) {
+                                xmlText = await response.text();
+                                if (xmlText && xmlText.trim().startsWith("<")) {
+                                    successStrategy = strategy.name;
+                                    break;
+                                }
+                            }
+                        } catch (e) {
+                            console.warn(`Strategy ${strategy.name} failed:`, e);
+                        }
+                    }
+
+                    if (!xmlText) {
+                        // Ultimate Fallback: JSON parser endpoint
+                        try {
+                            console.log("XML fetch failed. Attempting RSS2JSON API backup lookup...");
+                            const response = await fetch(`https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(RSS_FEED_URL)}`);
+                            const data = await response.json();
+                            if (data.status === 'ok') {
+                                setFeedMetadata({
+                                    title: data.feed.title,
+                                    description: data.feed.description,
+                                    image: data.feed.image,
+                                    author: data.feed.author || "Erica Kitamura"
+                                });
+                                const parsed = data.items.map(item => ({
+                                    title: item.title,
+                                    pubDate: item.pubDate,
+                                    description: item.description,
+                                    audioUrl: item.enclosure?.link || "",
+                                    image: item.thumbnail || data.feed.image,
+                                    guid: item.guid || item.title
+                                }));
+                                setEpisodes(parsed);
+                                setIsLoadingFeed(false);
+                                return;
+                            }
+                        } catch (backupErr) {
+                            console.error("Direct JSON fallback failed: ", backupErr);
+                        }
+                        
+                        setFeedError("Live feed offline. Please try refreshing again.");
+                        setIsLoadingFeed(false);
+                        return;
+                    }
+
+                    try {
+                        console.log(`Successfully acquired RSS XML via: ${successStrategy}`);
+                        const parser = new DOMParser();
+                        const xmlDoc = parser.parseFromString(xmlText, "text/xml");
+                        const channel = xmlDoc.querySelector("channel");
+                        
+                        if (!channel) {
+                            throw new Error("Missing XML Channel structural nodes.");
+                        }
+
+                        const title = channel.querySelector("title")?.textContent || "Podcast Performance Dashboard";
+                        const description = channel.querySelector("description")?.textContent || "";
+                        
+                        let mainImage = "";
+                        const itunesChannelImg = channel.getElementsByTagName("itunes:image")[0] || channel.getElementsByTagNameNS("http://www.itunes.com/dtds/podcast-1.0.dtd", "image")[0];
+                        if (itunesChannelImg) {
+                            mainImage = itunesChannelImg.getAttribute("href");
+                        }
+                        if (!mainImage) {
+                            mainImage = channel.querySelector("image > url")?.textContent || "";
+                        }
+
+                        setFeedMetadata({
+                            title,
+                            description,
+                            image: mainImage,
+                            author: "Erica Kitamura"
+                        });
+
+                        const items = xmlDoc.querySelectorAll("item");
+                        const parsedEpisodes = Array.from(items).map(item => {
+                            const epTitle = item.querySelector("title")?.textContent || "Untitled Episode";
+                            const pubDate = item.querySelector("pubDate")?.textContent || "";
+                            const epDescription = item.querySelector("description")?.textContent || "";
+                            const encl = item.querySelector("enclosure");
+                            const audioUrl = encl ? encl.getAttribute("url") : "";
+                            const guid = item.querySelector("guid")?.textContent || epTitle;
+
+                            let epImage = "";
+                            const itunesEpImg = item.getElementsByTagName("itunes:image")[0] || item.getElementsByTagNameNS("http://www.itunes.com/dtds/podcast-1.0.dtd", "image")[0];
+                            if (itunesEpImg) {
+                                epImage = itunesEpImg.getAttribute("href");
+                            }
+                            if (!epImage) {
+                                epImage = mainImage;
+                            }
+
+                            return {
+                                title: epTitle,
+                                pubDate,
+                                description: epDescription,
+                                audioUrl,
+                                image: epImage,
+                                guid
+                            };
+                        });
+
+                        setEpisodes(parsedEpisodes);
+                    } catch (err) {
+                        console.error("Direct parsing of retrieved XML failed: ", err);
+                        setFeedError("Failed parsing podcast data. Please refresh.");
+                    } finally {
+                        setIsLoadingFeed(false);
+                    }
+                }
+                fetchPodcastFeed();
+            }, []);
+
+            // Guarantee immediately saved data when states update
+            useEffect(() => {
+                localStorage.setItem('erica_podcast_subs_by_platform', JSON.stringify(platformSubs));
+            }, [platformSubs]);
+
+            useEffect(() => {
+                localStorage.setItem('erica_rss_podcast_stats_v2', JSON.stringify(stats));
+            }, [stats]);
+
+            useEffect(() => {
+                localStorage.setItem('erica_rss_episode_ratings', JSON.stringify(episodeRatings));
+            }, [episodeRatings]);
+
+            useEffect(() => {
+                if (window.lucide) {
+                    window.lucide.createIcons();
+                }
+            });
+
+            const triggerToast = (msg) => {
+                setToast(msg);
+                setTimeout(() => setToast(null), 3000);
+            };
+
+            // Calculate dynamic totals & proportions
+            const totalSubscribers = Object.values(platformSubs).reduce((sum, val) => sum + (Number(val) || 0), 0);
+
+            const platformPercentages = Object.entries(platformSubs).reduce((acc, [platform, count]) => {
+                const value = Number(count) || 0;
+                acc[platform] = totalSubscribers > 0 ? Math.round((value / totalSubscribers) * 100) : 0;
+                return acc;
+            }, {});
+
+            // Weighted average calculations
+            const calculatedRatingsMetrics = () => {
+                let weightedSum = 0;
+                let totalRatingsCount = 0;
+                
+                Object.values(episodeRatings).forEach(ep => {
+                    const count = Number(ep.ratingCount) || 0;
+                    const val = Number(ep.ratingVal) || 0;
+                    if (count > 0 && val > 0) {
+                        weightedSum += (val * count);
+                        totalRatingsCount += count;
+                    }
+                });
+
+                const average = totalRatingsCount > 0 ? (weightedSum / totalRatingsCount) : 0;
+                return {
+                    average: average.toFixed(2),
+                    totalCount: totalRatingsCount
+                };
+            };
+
+            const ratingSummary = calculatedRatingsMetrics();
+
+            const handleUpdatePlatformSubs = (e) => {
+                e.preventDefault();
+                const formData = new FormData(e.target);
+                const updatedSubs = {
+                    Spotify: Number(formData.get('Spotify')) || 0,
+                    ApplePodcasts: Number(formData.get('ApplePodcasts')) || 0,
+                    InsightTimer: Number(formData.get('InsightTimer')) || 0,
+                    AmazonMusic: Number(formData.get('AmazonMusic')) || 0,
+                    YouTube: Number(formData.get('YouTube')) || 0
+                };
+                
+                setPlatformSubs(updatedSubs);
+                // Explicitly force write to localStorage immediately to guarantee backup safety
+                localStorage.setItem('erica_podcast_subs_by_platform', JSON.stringify(updatedSubs));
+                setShowSubsModal(false);
+                triggerToast("Subscriber metrics saved securely!");
+            };
+
+            // Keeps track of user inputs locally inside each input box before they hit save
+            const handleEpisodeRatingInputChange = (guid, field, val) => {
+                setTempRatings(prev => ({
+                    ...prev,
+                    [guid]: {
+                        ...(prev[guid] || episodeRatings[guid] || { ratingCount: '', ratingVal: '' }),
+                        [field]: val
+                    }
+                }));
+            };
+
+            // Explicitly saves the ratings for a single episode
+            const handleSaveEpisodeRating = (guid) => {
+                const updatedData = tempRatings[guid] || episodeRatings[guid];
+                if (!updatedData) return;
+
+                const ratingCount = updatedData.ratingCount === '' ? '' : Number(updatedData.ratingCount);
+                const ratingVal = updatedData.ratingVal === '' ? '' : Number(updatedData.ratingVal);
+
+                if (ratingVal !== '' && (ratingVal < 1 || ratingVal > 5)) {
+                    triggerToast("Rating value must be between 1.0 and 5.0");
+                    return;
+                }
+
+                const updatedRatings = {
+                    ...episodeRatings,
+                    [guid]: {
+                        ratingCount: ratingCount || 0,
+                        ratingVal: ratingVal || 0
+                    }
+                };
+
+                setEpisodeRatings(updatedRatings);
+                // Commit to localStorage instantly
+                localStorage.setItem('erica_rss_episode_ratings', JSON.stringify(updatedRatings));
+                triggerToast("Episode ratings saved!");
+            };
+
+            // Export current state to physical computer
+            const handleExportData = () => {
+                const backupObj = {
+                    platformSubs,
+                    stats,
+                    episodeRatings
+                };
+                const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(backupObj, null, 2));
+                const downloadAnchor = document.createElement('a');
+                downloadAnchor.setAttribute("href", dataStr);
+                downloadAnchor.setAttribute("download", `erica_podcast_dashboard_backup_${new Date().toISOString().slice(0,10)}.json`);
+                document.body.appendChild(downloadAnchor);
+                downloadAnchor.click();
+                downloadAnchor.remove();
+                triggerToast("Backup exported successfully!");
+            };
+
+            // Import existing state backup configuration
+            const handleImportData = (e) => {
+                const fileReader = new FileReader();
+                fileReader.onload = event => {
+                    try {
+                        const parsedObj = JSON.parse(event.target.result);
+                        if (parsedObj.platformSubs) setPlatformSubs(parsedObj.platformSubs);
+                        if (parsedObj.stats) setStats(parsedObj.stats);
+                        if (parsedObj.episodeRatings) setEpisodeRatings(parsedObj.episodeRatings);
+                        
+                        // Commit immediately to localStorage
+                        if (parsedObj.platformSubs) localStorage.setItem('erica_podcast_subs_by_platform', JSON.stringify(parsedObj.platformSubs));
+                        if (parsedObj.stats) localStorage.setItem('erica_rss_podcast_stats_v2', JSON.stringify(parsedObj.stats));
+                        if (parsedObj.episodeRatings) localStorage.setItem('erica_rss_episode_ratings', JSON.stringify(parsedObj.episodeRatings));
+
+                        triggerToast("All configurations restored successfully!");
+                        setShowBackupPanel(false);
+                    } catch (err) {
+                        triggerToast("Invalid JSON Backup File.");
+                    }
+                };
+                if (e.target.files[0]) {
+                    fileReader.readAsText(e.target.files[0]);
+                }
+            };
+
+            const playEpisode = (ep) => {
+                if (currentEpisode && currentEpisode.guid === ep.guid) {
+                    if (isPlaying) {
+                        audioRef.current.pause();
+                        setIsPlaying(false);
+                    } else {
+                        audioRef.current.play();
+                        setIsPlaying(true);
+                    }
+                } else {
+                    const src = ep.audioUrl;
+                    if (!src) {
+                        triggerToast("No valid audio stream detected.");
+                        return;
+                    }
+                    setCurrentEpisode(ep);
+                    setIsPlaying(true);
+                    setAudioProgress(0);
+                    
+                    setTimeout(() => {
+                        if (audioRef.current) {
+                            audioRef.current.load();
+                            audioRef.current.play().catch(err => console.log("Audio play deferred.", err));
+                        }
+                    }, 80);
+                }
+            };
+
+            const handleTimeUpdate = () => {
+                if (audioRef.current) {
+                    setAudioProgress(audioRef.current.currentTime);
+                }
+            };
+
+            const handleLoadedMetadata = () => {
+                if (audioRef.current) {
+                    setAudioDuration(audioRef.current.duration);
+                }
+            };
+
+            const formatTime = (time) => {
+                if (isNaN(time)) return "00:00";
+                const mins = Math.floor(time / 60);
+                const secs = Math.floor(time % 60);
+                return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+            };
+
+            const handleScrub = (e) => {
+                const newTime = Number(e.target.value);
+                if (audioRef.current) {
+                    audioRef.current.currentTime = newTime;
+                    setAudioProgress(newTime);
+                }
+            };
+
+            // Pagination slice math
+            const indexOfLastEpisode = currentPage * episodesPerPage;
+            const indexOfFirstEpisode = indexOfLastEpisode - episodesPerPage;
+            const currentEpisodeSlice = episodes.slice(indexOfFirstEpisode, indexOfLastEpisode);
+            const totalPages = Math.ceil(episodes.length / episodesPerPage);
+
+            const handlePageChange = (pageNum) => {
+                setCurrentPage(pageNum);
+                window.scrollTo({ top: document.getElementById('episode-section-header')?.offsetTop - 80, behavior: 'smooth' });
+            };
+
+            return (
+                <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8">
+                    
+                    {/* Header */}
+                    <header className="mb-8 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-white/40 backdrop-blur-md border border-slate-200/60 p-6 rounded-2xl shadow-sm">
+                        <div>
+                            <div className="flex items-center gap-2">
+                                <span className="text-xs uppercase tracking-widest text-slate-500 font-semibold">Diagnostic Workspace</span>
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                            </div>
+                            <h1 className="text-3xl font-semibold text-slate-800 tracking-tight mt-1">
+                                Podcast Performance Dashboard
+                            </h1>
+                            <p className="text-xs text-slate-500 mt-1">
+                                Real-time dynamic listener analytics and platform synchronization
+                            </p>
+                        </div>
+                        
+                        <div className="flex flex-wrap gap-2">
+                            <button 
+                                onClick={() => setShowSubsModal(true)}
+                                className="bg-slate-800 hover:bg-slate-700 text-white font-medium text-xs px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 shadow-sm"
+                            >
+                                <i data-lucide="users" className="w-3.5 h-3.5"></i>
+                                <span>Platform Subscribers</span>
+                            </button>
+                            <button 
+                                onClick={() => setShowBackupPanel(!showBackupPanel)}
+                                className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-medium text-xs px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 shadow-sm"
+                            >
+                                <i data-lucide="database" className="w-3.5 h-3.5"></i>
+                                <span>Backup & Restore</span>
+                            </button>
+                        </div>
+                    </header>
+
+                    {/* Toast Notification Alert Banner */}
+                    {toast && (
+                        <div className="fixed top-6 right-6 z-50 bg-slate-900/90 text-white text-xs py-3 px-5 rounded-xl shadow-xl flex items-center gap-2 animate-bounce">
+                            <i data-lucide="check-circle" className="text-emerald-400 w-4 h-4"></i>
+                            <span>{toast}</span>
+                        </div>
+                    )}
+
+                    {/* Backup, Import, and Export Settings Card */}
+                    {showBackupPanel && (
+                        <div className="mb-8 bg-white/80 backdrop-blur-md border border-slate-200 rounded-2xl p-6 shadow-sm transition-all animate-fade-in">
+                            <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-700 mb-3 flex items-center gap-2">
+                                <i data-lucide="save" className="w-4 h-4 text-slate-500"></i>
+                                Configuration Backup Engine
+                            </h3>
+                            <p className="text-xs text-slate-500 mb-4">
+                                Keep your saved data permanently secure! Export your dashboard parameters to your computer, or import them on a different device.
+                            </p>
+                            <div className="flex flex-wrap gap-3">
+                                <button
+                                    onClick={handleExportData}
+                                    className="bg-slate-800 hover:bg-slate-700 text-white text-xs px-4 py-2 rounded-lg transition flex items-center gap-1.5 font-medium"
+                                >
+                                    <i data-lucide="download" className="w-3.5 h-3.5"></i>
+                                    Export Saved Data (.json)
+                                </button>
+                                <button
+                                    onClick={() => fileInputRef.current.click()}
+                                    className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs px-4 py-2 rounded-lg transition flex items-center gap-1.5 font-medium"
+                                >
+                                    <i data-lucide="upload" className="w-3.5 h-3.5"></i>
+                                    Import / Restore Backup
+                                </button>
+                                <input 
+                                    type="file" 
+                                    ref={fileInputRef} 
+                                    onChange={handleImportData} 
+                                    className="hidden" 
+                                    accept=".json"
+                                />
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Core Numerical KPI Grid */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+                        
+                        {/* Dynamic Sum Total Subscribers */}
+                        <div className="bg-white/70 backdrop-blur-md border border-slate-200/60 rounded-2xl p-5 shadow-sm">
+                            <div className="flex justify-between items-center text-slate-400 mb-2">
+                                <span className="text-xs font-semibold uppercase tracking-wider">Total Subscribers</span>
+                                <i data-lucide="users" className="w-4 h-4 text-slate-500"></i>
+                            </div>
+                            <div className="flex items-baseline justify-between">
+                                <div className="text-3xl font-bold text-slate-800 tracking-tight">
+                                    {totalSubscribers.toLocaleString()}
+                                </div>
+                                <button 
+                                    onClick={() => setShowSubsModal(true)}
+                                    className="text-xs text-slate-400 hover:text-slate-600 underline flex items-center gap-1 transition"
+                                >
+                                    <i data-lucide="pencil" className="w-3 h-3"></i>
+                                    <span>Sync</span>
+                                </button>
+                            </div>
+                            <p className="text-[10px] text-slate-500 mt-2">Sum of your platform indicators</p>
+                        </div>
+
+                        {/* Configured Listener Retention Card */}
+                        <div className="bg-white/70 backdrop-blur-md border border-slate-200/60 rounded-2xl p-5 shadow-sm">
+                            <div className="flex justify-between items-center text-slate-400 mb-2">
+                                <span className="text-xs font-semibold uppercase tracking-wider">Average Retention</span>
+                                <i data-lucide="activity" className="w-4 h-4 text-slate-500"></i>
+                            </div>
+                            <div className="flex items-baseline justify-between">
+                                <div className="text-3xl font-bold text-slate-800 tracking-tight">
+                                    {stats.retentionRate}%
+                                </div>
+                                <button 
+                                    onClick={() => setShowRetentionModal(true)}
+                                    className="text-xs text-slate-400 hover:text-slate-600 underline flex items-center gap-1 transition"
+                                >
+                                    <i data-lucide="pencil" className="w-3 h-3"></i>
+                                    <span>Edit</span>
+                                </button>
+                            </div>
+                            <p className="text-[10px] text-slate-500 mt-2">Target benchmark episode completion rate</p>
+                        </div>
+
+                        {/* Weighted Dynamic Average Rating */}
+                        <div className="bg-white/70 backdrop-blur-md border border-slate-200/60 rounded-2xl p-5 shadow-sm">
+                            <div className="flex justify-between items-center text-slate-400 mb-2">
+                                <span className="text-xs font-semibold uppercase tracking-wider">Average Rating</span>
+                                <i data-lucide="star" className="w-4 h-4 text-amber-500 fill-amber-400"></i>
+                            </div>
+                            <div className="text-3xl font-bold text-slate-800 tracking-tight">
+                                {ratingSummary.average > 0 ? `${ratingSummary.average} / 5.0` : "0.0 / 5.0"}
+                            </div>
+                            <p className="text-[10px] text-slate-500 mt-2">
+                                Calculated from {ratingSummary.totalCount.toLocaleString()} total logged ratings
+                            </p>
+                        </div>
+
+                        {/* Dynamic Count of Live Episodes loaded from RSS link */}
+                        <div className="bg-white/70 backdrop-blur-md border border-slate-200/60 rounded-2xl p-5 shadow-sm">
+                            <div className="flex justify-between items-center text-slate-400 mb-2">
+                                <span className="text-xs font-semibold uppercase tracking-wider">Episodes Count</span>
+                                <i data-lucide="mic" className="w-4 h-4 text-slate-500"></i>
+                            </div>
+                            <div className="text-3xl font-bold text-slate-800 tracking-tight">
+                                {isLoadingFeed ? "..." : episodes.length}
+                            </div>
+                            <p className="text-[10px] text-slate-500 mt-2">Pulled directly from real-time RSS Feed</p>
+                        </div>
+                    </div>
+
+                    {/* Dashboard Columns */}
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                        
+                        {/* Column 1: Metadata Card & Calculated Platform distribution chart */}
+                        <div className="space-y-6">
+                            
+                            {/* Live RSS Feed Metadata card */}
+                            <div className="bg-white/80 backdrop-blur-md border border-slate-200/60 rounded-2xl p-6 shadow-sm">
+                                <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-700 mb-4 flex items-center gap-2">
+                                    <i data-lucide="info" className="w-4 h-4 text-slate-500"></i>
+                                    Show Summary
+                                </h3>
+
+                                {isLoadingFeed ? (
+                                    <div className="flex flex-col items-center justify-center py-12 text-slate-400">
+                                        <div className="w-6 h-6 border-2 border-slate-400 border-t-transparent rounded-full animate-spin mb-3"></div>
+                                        <span className="text-xs">Connecting to RSS feed...</span>
+                                    </div>
+                                ) : feedError ? (
+                                    <div className="bg-red-50 text-red-700 p-4 rounded-xl border border-red-100 text-xs">
+                                        {feedError}
+                                    </div>
+                                ) : (
+                                    <div className="space-y-4">
+                                        {feedMetadata?.image && (
+                                            <div className="relative aspect-square w-full rounded-xl overflow-hidden shadow-sm max-w-[180px] mx-auto border border-slate-200/60 bg-white">
+                                                <img 
+                                                    src={feedMetadata.image} 
+                                                    alt="Podcast Cover Art" 
+                                                    className="w-full h-full object-cover"
+                                                    onError={(e) => {
+                                                        e.target.onerror = null;
+                                                        e.target.src = "https://placehold.co/400x400/eae5db/475569?text=Cover+Art";
+                                                    }}
+                                                />
+                                            </div>
+                                        )}
+                                        <div className="text-center">
+                                            <h4 className="text-base font-semibold text-slate-800 leading-snug">{feedMetadata?.title}</h4>
+                                            <p className="text-[10px] text-slate-400 mt-0.5">Host: {feedMetadata?.author}</p>
+                                        </div>
+                                        <p className="text-[11px] text-slate-500 leading-relaxed max-h-32 overflow-y-auto pt-3 border-t border-slate-100">
+                                            {feedMetadata?.description || "No public feed summary found."}
+                                        </p>
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Dynamically Computed Platform Share metrics */}
+                            <div className="bg-white/80 backdrop-blur-md border border-slate-200/60 rounded-2xl p-6 shadow-sm">
+                                <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-700 mb-4 flex items-center gap-2">
+                                    <i data-lucide="pie-chart" className="w-4 h-4 text-slate-500"></i>
+                                    Platform Share
+                                </h3>
+                                <div className="space-y-4">
+                                    {[
+                                        { label: 'Spotify', key: 'Spotify', color: '#c9d8cd' }, // Sage
+                                        { label: 'Apple Podcasts', key: 'ApplePodcasts', color: '#d5c3cd' }, // Lilac
+                                        { label: 'Insight Timer', key: 'InsightTimer', color: '#efe5c9' }, // Sand
+                                        { label: 'Amazon Music', key: 'AmazonMusic', color: '#bcd2d6' }, // Slate Blue
+                                        { label: 'YouTube', key: 'YouTube', color: '#e9c8bc' } // Terracotta
+                                    ].map((pf) => {
+                                        const share = platformPercentages[pf.key] || 0;
+                                        const count = platformSubs[pf.key] || 0;
+                                        return (
+                                            <div key={pf.key} className="space-y-1">
+                                                <div className="flex justify-between text-xs">
+                                                    <span className="text-slate-600 flex items-center gap-1.5 font-medium">
+                                                        <span className="w-2.5 h-2.5 rounded-full border border-slate-300" style={{ backgroundColor: pf.color }}></span>
+                                                        {pf.label}
+                                                    </span>
+                                                    <span className="text-slate-400 font-semibold text-[11px]">
+                                                        {count.toLocaleString()} ({share}%)
+                                                    </span>
+                                                </div>
+                                                <div className="w-full bg-slate-100/60 rounded-full h-1.5 overflow-hidden border border-slate-200/20">
+                                                    <div 
+                                                        className="h-full rounded-full transition-all duration-500" 
+                                                        style={{ width: `${share}%`, backgroundColor: pf.color }}
+                                                    ></div>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                    {totalSubscribers === 0 && (
+                                        <div className="text-[10px] text-slate-400 italic text-center py-4 border border-dashed border-slate-200 rounded-lg bg-slate-50/50">
+                                            Please set platform subscriber values to generate dynamic distribution stats.
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Column 2 & 3: Live Paginated Episodes Feed */}
+                        <div id="episode-section-header" className="lg:col-span-2 space-y-6">
+                            
+                            <div className="bg-white/80 backdrop-blur-md border border-slate-200/60 rounded-2xl p-6 shadow-sm">
+                                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
+                                    <div>
+                                        <h3 className="text-base font-semibold text-slate-800 flex items-center gap-2">
+                                            <i data-lucide="play-circle" className="text-slate-500 w-4 h-4"></i>
+                                            Live Episodes Feed ({episodes.length})
+                                        </h3>
+                                        <p className="text-xs text-slate-500">Review, add ratings, and click "Save" to update your dashboard average.</p>
+                                    </div>
+                                    
+                                    {/* Pagination Controls */}
+                                    {totalPages > 1 && (
+                                        <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200 text-xs">
+                                            <button
+                                                disabled={currentPage === 1}
+                                                onClick={() => handlePageChange(currentPage - 1)}
+                                                className="px-2 py-1 rounded disabled:opacity-30 text-slate-600 hover:text-slate-800 transition"
+                                            >
+                                                Prev
+                                            </button>
+                                            <span className="px-2 text-slate-500">
+                                                Page {currentPage} of {totalPages}
+                                            </span>
+                                            <button
+                                                disabled={currentPage === totalPages}
+                                                onClick={() => handlePageChange(currentPage + 1)}
+                                                className="px-2 py-1 rounded disabled:opacity-30 text-slate-600 hover:text-slate-800 transition"
+                                            >
+                                                Next
+                                            </button>
+                                        </div>
+                                    )}
+                                </div>
+
+                                {isLoadingFeed ? (
+                                    <div className="text-center py-12 text-slate-400">
+                                        <div className="w-6 h-6 border-2 border-slate-400 border-t-transparent rounded-full animate-spin mx-auto mb-3"></div>
+                                        <span className="text-xs">Connecting to RSS podcast feed...</span>
+                                    </div>
+                                ) : episodes.length === 0 ? (
+                                    <div className="text-center py-12 text-slate-400 italic border border-dashed border-slate-200 rounded-xl">
+                                        No episodes located in your RSS feed link.
+                                    </div>
+                                ) : (
+                                    <div className="space-y-4">
+                                        {currentEpisodeSlice.map((ep) => {
+                                            const isActive = currentEpisode && currentEpisode.guid === ep.guid;
+                                            
+                                            // Fallback logic to get current saved values vs temp state input changes
+                                            const savedRating = episodeRatings[ep.guid] || { ratingCount: '', ratingVal: '' };
+                                            const currentInputVal = tempRatings[ep.guid] !== undefined 
+                                                ? tempRatings[ep.guid] 
+                                                : { ratingCount: savedRating.ratingCount, ratingVal: savedRating.ratingVal };
+
+                                            const isChanged = tempRatings[ep.guid] !== undefined && (
+                                                tempRatings[ep.guid].ratingCount !== savedRating.ratingCount || 
+                                                tempRatings[ep.guid].ratingVal !== savedRating.ratingVal
+                                            );
+
+                                            return (
+                                                <div 
+                                                    key={ep.guid}
+                                                    className={`p-4 rounded-xl border transition-all flex flex-col md:flex-row justify-between items-start md:items-center gap-4 ${isActive ? 'bg-slate-50 border-slate-400 shadow-sm' : 'bg-white/50 border-slate-200/60 hover:border-slate-300 hover:bg-white'}`}
+                                                >
+                                                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                                                        {/* Episode Artwork Thumbnail */}
+                                                        <div className="w-12 h-12 rounded-lg overflow-hidden bg-slate-100 flex-shrink-0 border border-slate-200/80">
+                                                            <img 
+                                                                src={ep.image} 
+                                                                alt="Episode Art" 
+                                                                className="w-full h-full object-cover"
+                                                                onError={(e) => {
+                                                                    e.target.onerror = null;
+                                                                    e.target.src = "https://placehold.co/100x100/eae5db/475569?text=Cover";
+                                                                }}
+                                                            />
+                                                        </div>
+                                                        
+                                                        <div className="min-w-0 flex-1">
+                                                            <h4 className="font-semibold text-slate-800 text-xs truncate" title={ep.title}>
+                                                                {ep.title}
+                                                            </h4>
+                                                            <p className="text-[10px] text-slate-400 mt-0.5">
+                                                                {ep.pubDate ? new Date(ep.pubDate).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : ""}
+                                                            </p>
+                                                        </div>
+                                                    </div>
+
+                                                    {/* Rating edit controls with tactical "Save" interaction */}
+                                                    <div className="flex flex-wrap items-center gap-3 bg-slate-100/50 p-2 rounded-xl border border-slate-200/40 w-full md:w-auto">
+                                                        <div className="flex items-center gap-1">
+                                                            <span className="text-[9px] text-slate-400 uppercase font-semibold">Ratings</span>
+                                                            <input 
+                                                                type="number" 
+                                                                placeholder="Count"
+                                                                value={currentInputVal.ratingCount}
+                                                                onChange={(e) => handleEpisodeRatingInputChange(ep.guid, 'ratingCount', e.target.value)}
+                                                                className="w-14 bg-white border border-slate-200 rounded px-1.5 py-1 text-xs text-center font-medium"
+                                                            />
+                                                        </div>
+                                                        <div className="flex items-center gap-1">
+                                                            <span className="text-[9px] text-slate-400 uppercase font-semibold">Value</span>
+                                                            <input 
+                                                                type="number" 
+                                                                step="0.1"
+                                                                min="1"
+                                                                max="5"
+                                                                placeholder="1-5"
+                                                                value={currentInputVal.ratingVal}
+                                                                onChange={(e) => handleEpisodeRatingInputChange(ep.guid, 'ratingVal', e.target.value)}
+                                                                className="w-14 bg-white border border-slate-200 rounded px-1.5 py-1 text-xs text-center font-medium"
+                                                            />
+                                                        </div>
+                                                        <button
+                                                            onClick={() => handleSaveEpisodeRating(ep.guid)}
+                                                            className={`text-[10px] font-semibold px-2 py-1 rounded transition-all flex items-center gap-1 ${isChanged ? 'bg-indigo-600 text-white shadow-sm' : 'bg-slate-200 hover:bg-slate-300 text-slate-600'}`}
+                                                            title="Commit changes to local memory storage"
+                                                        >
+                                                            <i data-lucide="check" className="w-3 h-3"></i>
+                                                            <span>Save</span>
+                                                        </button>
+                                                    </div>
+                                                    
+                                                    {/* Media Play Toggle */}
+                                                    <button
+                                                        onClick={() => playEpisode(ep)}
+                                                        className={`w-9 h-9 rounded-full flex items-center justify-center transition-all flex-shrink-0 ${isActive && isPlaying ? 'bg-slate-800 text-white' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'}`}
+                                                    >
+                                                        {isActive && isPlaying ? (
+                                                            <i data-lucide="pause" className="w-3.5 h-3.5"></i>
+                                                        ) : (
+                                                            <i data-lucide="play" className="w-3.5 h-3.5 fill-slate-700 ml-0.5"></i>
+                                                        )}
+                                                    </button>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+
+                                {/* Bottom Pagination navigation block */}
+                                {totalPages > 1 && (
+                                    <div className="mt-6 pt-6 border-t border-slate-100 flex flex-col sm:flex-row justify-between items-center gap-4 text-xs text-slate-500">
+                                        <span>Showing indices {indexOfFirstEpisode + 1} to {Math.min(indexOfLastEpisode, episodes.length)} of {episodes.length} items</span>
+                                        <div className="flex flex-wrap gap-1">
+                                            <button
+                                                disabled={currentPage === 1}
+                                                onClick={() => handlePageChange(currentPage - 1)}
+                                                className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-30 disabled:pointer-events-none transition"
+                                            >
+                                                Previous
+                                            </button>
+                                            {Array.from({ length: totalPages }).map((_, idx) => (
+                                                <button
+                                                    key={idx}
+                                                    onClick={() => handlePageChange(idx + 1)}
+                                                    className={`px-2.5 py-1 rounded transition ${currentPage === idx + 1 ? 'bg-slate-800 text-white font-medium border border-slate-800' : 'bg-white border border-slate-200 hover:bg-slate-50'}`}
+                                                >
+                                                    {idx + 1}
+                                                </button>
+                                            ))}
+                                            <button
+                                                disabled={currentPage === totalPages}
+                                                onClick={() => handlePageChange(currentPage + 1)}
+                                                className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-30 disabled:pointer-events-none transition"
+                                            >
+                                                Next
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+
+                        </div>
+                    </div>
+
+                    {/* Audio Context Engine Binding element */}
+                    {currentEpisode && (
+                        <audio
+                            ref={audioRef}
+                            src={currentEpisode.audioUrl}
+                            onTimeUpdate={handleTimeUpdate}
+                            onLoadedMetadata={handleLoadedMetadata}
+                            onEnded={() => setIsPlaying(false)}
+                        />
+                    )}
+
+                    {/* Bottom Floating Control Panel */}
+                    {currentEpisode && (
+                        <div className="fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-md border-t border-slate-200/80 px-6 py-4 shadow-xl z-40 transition-all">
+                            <div className="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-4">
+                                <div className="flex items-center gap-3 w-full md:w-1/3 min-w-0">
+                                    <div className="w-10 h-10 rounded-lg overflow-hidden bg-slate-100 flex-shrink-0 border border-slate-200">
+                                        <img 
+                                            src={currentEpisode.image || feedMetadata?.image} 
+                                            alt="Playing Cover"
+                                            className="w-full h-full object-cover"
+                                            onError={(e) => {
+                                                e.target.onerror = null;
+                                                e.target.src = "https://placehold.co/100x100/eae5db/475569?text=Cover";
+                                            }}
+                                        />
+                                    </div>
+                                    <div className="min-w-0">
+                                        <p className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider">Active Track</p>
+                                        <p className="text-xs font-semibold text-slate-800 truncate" title={currentEpisode.title}>
+                                            {currentEpisode.title}
+                                        </p>
+                                    </div>
+                                </div>
+
+                                <div className="flex flex-col items-center gap-1.5 w-full md:w-1/2">
+                                    <div className="flex items-center gap-4">
+                                        <button 
+                                            onClick={() => {
+                                                if (audioRef.current) {
+                                                    audioRef.current.currentTime = Math.max(0, audioRef.current.currentTime - 10);
+                                                }
+                                            }}
+                                            className="text-slate-400 hover:text-slate-600 transition"
+                                            title="Rewind 10 Seconds"
+                                        >
+                                            <i data-lucide="rotate-ccw" className="w-4 h-4"></i>
+                                        </button>
+                                        <button 
+                                            onClick={() => playEpisode(currentEpisode)}
+                                            className="w-9 h-9 rounded-full bg-slate-800 hover:bg-slate-700 text-white flex items-center justify-center transition-all shadow-sm"
+                                        >
+                                            {isPlaying ? <i data-lucide="pause" className="w-4 h-4"></i> : <i data-lucide="play" className="w-4 h-4 fill-white ml-0.5"></i>}
+                                        </button>
+                                        <button 
+                                            onClick={() => {
+                                                if (audioRef.current) {
+                                                    audioRef.current.currentTime = Math.min(audioDuration, audioRef.current.currentTime + 10);
+                                                }
+                                            }}
+                                            className="text-slate-400 hover:text-slate-600 transition"
+                                            title="Forward 10 Seconds"
+                                        >
+                                            <i data-lucide="rotate-cw" className="w-4 h-4"></i>
+                                        </button>
+                                    </div>
+                                    <div className="flex items-center gap-2 w-full text-[10px] text-slate-500">
+                                        <span>{formatTime(audioProgress)}</span>
+                                        <input 
+                                            type="range"
+                                            min="0"
+                                            max={audioDuration || 0}
+                                            value={audioProgress}
+                                            onChange={handleScrub}
+                                            className="w-full h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-slate-700"
+                                        />
+                                        <span>{formatTime(audioDuration)}</span>
+                                    </div>
+                                </div>
+
+                                <div className="hidden md:flex justify-end w-1/3 items-center gap-2">
+                                    <i data-lucide="volume-2" className="w-4 h-4 text-slate-400"></i>
+                                    <input 
+                                        type="range"
+                                        min="0"
+                                        max="1"
+                                        step="0.05"
+                                        defaultValue="0.8"
+                                        onChange={(e) => {
+                                            if (audioRef.current) audioRef.current.volume = e.target.value;
+                                        }}
+                                        className="w-16 h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-slate-700"
+                                    />
+                                    <button 
+                                        onClick={() => setCurrentEpisode(null)}
+                                        className="text-slate-400 hover:text-slate-600 transition ml-4"
+                                        title="Close Player"
+                                    >
+                                        <i data-lucide="x" className="w-4 h-4"></i>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* MODAL 1: Platform Metrics Synchronization Form */}
+                    {showSubsModal && (
+                        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex justify-center items-center z-50 p-4 animate-fade-in">
+                            <div className="bg-white border border-slate-200 rounded-2xl p-6 max-w-md w-full shadow-2xl relative max-h-[90vh] overflow-y-auto">
+                                <button 
+                                    onClick={() => setShowSubsModal(false)}
+                                    className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 transition"
+                                >
+                                    <i data-lucide="x" className="w-4 h-4"></i>
+                                </button>
+                                
+                                <div className="mb-5">
+                                    <h3 className="text-base font-semibold text-slate-800">Platform Metrics Sync</h3>
+                                    <p className="text-[11px] text-slate-500 mt-1">
+                                        Input your current stats. These numbers are used to calculate subscriber sums and platform share statistics.
+                                    </p>
+                                </div>
+
+                                <form onSubmit={handleUpdatePlatformSubs} className="space-y-4">
+                                    {[
+                                        { label: 'Spotify', key: 'Spotify' },
+                                        { label: 'Apple Podcasts', key: 'ApplePodcasts' },
+                                        { label: 'Insight Timer', key: 'InsightTimer' },
+                                        { label: 'Amazon Music', key: 'AmazonMusic' },
+                                        { label: 'YouTube', key: 'YouTube' }
+                                    ].map((field) => (
+                                        <div key={field.key} className="flex flex-col gap-1">
+                                            <label className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                                                {field.label}
+                                            </label>
+                                            <input 
+                                                type="number"
+                                                name={field.key}
+                                                defaultValue={platformSubs[field.key]}
+                                                placeholder="0"
+                                                className="w-full bg-slate-50/50 border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none"
+                                            />
+                                        </div>
+                                    ))}
+
+                                    <button 
+                                        type="submit" 
+                                        className="w-full bg-slate-800 hover:bg-slate-700 text-white font-medium py-2 rounded-lg text-xs transition mt-2 shadow-sm"
+                                    >
+                                        Save Metrics
+                                    </button>
+                                </form>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* MODAL 2: Listener Retention Parameter Sync */}
+                    {showRetentionModal && (
+                        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex justify-center items-center z-50 p-4 animate-fade-in">
+                            <div className="bg-white border border-slate-200 rounded-2xl p-6 max-w-sm w-full shadow-2xl relative">
+                                <button 
+                                    onClick={() => setShowRetentionModal(false)}
+                                    className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 transition"
+                                >
+                                    <i data-lucide="x" className="w-4 h-4"></i>
+                                </button>
+                                
+                                <div className="mb-4">
+                                    <h3 className="text-base font-semibold text-slate-800">Target Retention Parameter</h3>
+                                    <p className="text-[11px] text-slate-500 mt-1">
+                                        Update the estimated listener completion percentage parameters.
+                                    </p>
+                                </div>
+
+                                <div className="space-y-4">
+                                    <div className="flex flex-col gap-1">
+                                        <label className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Retention rate (%)</label>
+                                        <input 
+                                            type="number"
+                                            min="0"
+                                            max="100"
+                                            value={stats.retentionRate}
+                                            onChange={(e) => {
+                                                const val = Number(e.target.value) || 0;
+                                                setStats({ retentionRate: val });
+                                                localStorage.setItem('erica_rss_podcast_stats_v2', JSON.stringify({ retentionRate: val }));
+                                            }}
+                                            className="w-full bg-slate-50/50 border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none"
+                                        />
+                                    </div>
+                                    <button 
+                                        onClick={() => {
+                                            setShowRetentionModal(false);
+                                            triggerToast("Retention rate updated!");
+                                        }}
+                                        className="w-full bg-slate-800 hover:bg-slate-700 text-white font-medium py-2 rounded-lg text-xs transition shadow-sm"
+                                    >
+                                        Update Benchmark
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
